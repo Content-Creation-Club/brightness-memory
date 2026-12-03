@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Xiaomi 15, OS4.0.4.0.XOCCNXM: sampled physical upper envelope; panel floor below.
+     G = linear config_goodCurve at lux (0:50, 30:300, 1000:550, 5000:1060).
+     Interpolate auto factors F1/F2 at min(lux,8000). For these G > 30,
+     N = 30 + (G-30)*(1060*F2-30)/1030. If N <= 100,
+     N = 2*F1 + (N-2)*(100-2*F1)/98. Above 8000 multiply by the high-lux scale.
+     8000: 1060*0.6540377 = 693.280 nits; 64000: 693.280*3.018868 = 2092.92 nits.
+     Between the samples below the wake envelope interpolates linearly. -->
+<brightnessMemory version="1">
+    <edit boundariesLux="30, 300" />
+    <envelope lux="0, 1, 5, 10, 15, 20, 25,
+                   30, 100, 500, 1000, 2000, 3000, 4000,
+                   5000, 8000, 9053, 11684, 14316, 16947, 19579,
+                   22211, 24842, 27474, 30106, 32737, 38000, 43263,
+                   48526, 53790, 59053, 64000"
+              maxNits="34.357, 36.173, 45.886, 61.91, 81.91, 105.909, 134.197,
+                       166.625, 175.754, 227.921, 293.13, 377.638, 470.019, 543.199,
+                       616.602, 693.28, 719.442, 784.845, 850.249, 915.653, 981.056,
+                       1046.46, 1111.864, 1177.268, 1242.672, 1308.075, 1438.883, 1569.691,
+                       1700.498, 1831.305, 1962.113, 2092.921" />
+</brightnessMemory>

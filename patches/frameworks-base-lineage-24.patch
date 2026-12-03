@@ -1,0 +1,500 @@
+diff --git a/core/res/res/values/config.xml b/core/res/res/values/config.xml
+index a19202f..6dc9d9c 100644
+--- a/core/res/res/values/config.xml
++++ b/core/res/res/values/config.xml
+@@ -1663,6 +1663,9 @@
+     <!-- Light sensor event rate in milliseconds for automatic brightness control. -->
+     <integer name="config_autoBrightnessLightSensorRate">250</integer>
+ 
++    <!-- Optional system-server curve editor for the default internal display. -->
++    <string name="config_brightnessCurvePolicy" translatable="false" />
++
+     <!-- The maximum range of gamma adjustment possible using the screen
+          auto-brightness adjustment setting. -->
+     <fraction name="config_autoBrightnessAdjustmentMaxGamma">300%</fraction>
+diff --git a/core/res/res/values/symbols.xml b/core/res/res/values/symbols.xml
+index f20a2b6..51c2535 100644
+--- a/core/res/res/values/symbols.xml
++++ b/core/res/res/values/symbols.xml
+@@ -2206,6 +2206,7 @@
+   <java-symbol type="dimen" name="task_height_of_minimized_mode" />
+   <java-symbol type="fraction" name="config_screenAutoBrightnessDozeScaleFactor" />
+   <java-symbol type="bool" name="config_allowPriorityVibrationsInLowPowerMode" />
++  <java-symbol type="string" name="config_brightnessCurvePolicy" />
+   <java-symbol type="fraction" name="config_autoBrightnessAdjustmentMaxGamma" />
+   <java-symbol type="integer" name="config_autoBrightnessBrighteningLightDebounce"/>
+   <java-symbol type="integer" name="config_autoBrightnessDarkeningLightDebounce"/>
+diff --git a/services/core/java/com/android/server/display/BrightnessCurvePolicy.java b/services/core/java/com/android/server/display/BrightnessCurvePolicy.java
+new file mode 100644
+index 0000000..3ec1027
+--- /dev/null
++++ b/services/core/java/com/android/server/display/BrightnessCurvePolicy.java
+@@ -0,0 +1,23 @@
++/*
++ * Copyright (C) 2026 YorokobiMaster
++ * SPDX-License-Identifier: Apache-2.0
++ */
++package com.android.server.display;
++
++import java.io.PrintWriter;
++
++/** Optional session-local editor for the default physical mapper. Calls are serialized by the host. */
++public interface BrightnessCurvePolicy {
++    record Environment(String uniqueDisplayId, float minNits, float maxNits) {}
++    record Curve(float[] lux, float[] nits) {}
++
++    void commit(float lux, float preWhiteBalanceNits);
++    /** Fit the effective baseline; null selects the baseline and enables application corrections. */
++    Curve fit(float[] lux, float[] baselineNits);
++    void setInteractive(boolean interactive, long elapsedRealtimeMs);
++    /** True if the cached curve needs rebuilding before evaluating this accepted lux. */
++    boolean onAcceptedLux(float lux);
++    void setSuspended(boolean suspended);
++    void clear();
++    void dump(PrintWriter pw);
++}
+diff --git a/services/core/java/com/android/server/display/BrightnessMappingStrategy.java b/services/core/java/com/android/server/display/BrightnessMappingStrategy.java
+index 19195d8..5e94e23 100644
+--- a/services/core/java/com/android/server/display/BrightnessMappingStrategy.java
++++ b/services/core/java/com/android/server/display/BrightnessMappingStrategy.java
+@@ -833,6 +833,10 @@ public abstract class BrightnessMappingStrategy {
+         // A spline mapping from the current ambient light in lux to the desired display brightness
+         // in nits.
+         private Spline mBrightnessSpline;
++        private BrightnessCurvePolicy mCurvePolicy;
++        private boolean mHasPolicyPins;
++        // Native drags under RBC or another config can infer a different adjustment.
++        private float mExplicitCurveAdjustment;
+ 
+         // A spline mapping from nits to the corresponding brightness value, normalized to the range
+         // [0, 1.0].
+@@ -915,6 +919,55 @@ public abstract class BrightnessMappingStrategy {
+             computeSpline();
+         }
+ 
++        void setCurvePolicy(BrightnessCurvePolicy policy) {
++            mCurvePolicy = policy;
++        }
++
++        boolean hasCurvePolicy() {
++            return mCurvePolicy != null;
++        }
++
++        boolean usesCurvePolicy() {
++            return mCurvePolicy != null && isDefaultConfig() && !mBrightnessRangeAdjustmentApplied;
++        }
++
++        // True from the operation requests one rebuild, never one per pin.
++        void updatePolicy(java.util.function.Predicate<BrightnessCurvePolicy> operation) {
++            if (mCurvePolicy == null) return;
++            try {
++                if (operation.test(mCurvePolicy)) computeSpline();
++            } catch (RuntimeException | LinkageError e) {
++                disableCurvePolicy(e);
++                computeSpline();
++            }
++        }
++
++        private void disableCurvePolicy(Throwable e) {
++            Slog.e(TAG, "Disabling brightness curve policy", e);
++            mCurvePolicy = null;
++            mHasPolicyPins = false;
++        }
++
++        void commitCurvePoint(float lux, float brightness) {
++            updatePolicy(policy -> {
++                float nits = convertToNits(brightness);
++                if (mDisplayWhiteBalanceController != null) {
++                    // The forward transform is linear in nits, including its identity fallback.
++                    float gain = mDisplayWhiteBalanceController.calculateAdjustedBrightnessNits(1f);
++                    if (Float.isFinite(gain) && gain > 0f) nits /= gain;
++                }
++                policy.commit(lux, nits);
++                return true;
++            });
++        }
++
++        void clearCurvePoints() {
++            updatePolicy(policy -> {
++                policy.clear();
++                return mHasPolicyPins;
++            });
++        }
++
+         @Override
+         public long getShortTermModelTimeout() {
+             if (mConfig.getShortTermModelTimeoutMillis() >= 0) {
+@@ -935,6 +988,9 @@ public abstract class BrightnessMappingStrategy {
+             if (mLoggingEnabled) {
+                 PLOG.start("brightness configuration");
+             }
++            clearCurvePoints();
++            if (hasCurvePolicy() && !mBrightnessRangeAdjustmentApplied
++                    && config.equals(mDefaultConfig)) clearUserDataPoints();
+             mConfig = config;
+             computeSpline();
+             return true;
+@@ -958,7 +1014,7 @@ public abstract class BrightnessMappingStrategy {
+             float brightness = mAdjustedNitsToBrightnessSpline.interpolate(nits);
+             // Correct the brightness according to the current application and its category, but
+             // only if no user data point is set (as this will override the user setting).
+-            if (mUserLux == -1) {
++            if (!hasUserDataPoints()) {
+                 brightness = correctBrightness(brightness, packageName, category);
+             } else if (mLoggingEnabled) {
+                 Slog.d(TAG, "user point set, correction not applied");
+@@ -974,6 +1030,7 @@ public abstract class BrightnessMappingStrategy {
+         @Override
+         public boolean setAutoBrightnessAdjustment(float adjustment) {
+             adjustment = MathUtils.constrain(adjustment, -1, 1);
++            if (hasCurvePolicy()) mExplicitCurveAdjustment = adjustment;
+             if (adjustment == mAutoBrightnessAdjustment) {
+                 return false;
+             }
+@@ -1026,7 +1083,7 @@ public abstract class BrightnessMappingStrategy {
+             mAutoBrightnessAdjustment = adjustment;
+             mUserLux = lux;
+             mUserBrightness = brightness;
+-            computeSpline();
++            computeSpline(false /* usePolicy */);
+ 
+             if (mPreviousBrightnessSplines.size() == NO_OF_PREVIOUS_CONFIGS_TO_LOG) {
+                 mPreviousBrightnessSplines.remove(0);
+@@ -1053,7 +1110,7 @@ public abstract class BrightnessMappingStrategy {
+ 
+         @Override
+         public boolean hasUserDataPoints() {
+-            return mUserLux != INVALID_LUX;
++            return usesCurvePolicy() ? mHasPolicyPins : mUserLux != INVALID_LUX;
+         }
+ 
+         @Override
+@@ -1081,6 +1138,10 @@ public abstract class BrightnessMappingStrategy {
+         @Override
+         public void dump(PrintWriter pw, float hbmTransition) {
+             pw.println("PhysicalMappingStrategy");
++            updatePolicy(policy -> {
++                policy.dump(pw);
++                return false;
++            });
+             pw.println("  mConfig=" + mConfig);
+             pw.println("  mBrightnessSpline=" + mBrightnessSpline);
+             pw.println("  mNitsToBrightnessSpline=" + mNitsToBrightnessSpline);
+@@ -1247,6 +1308,11 @@ public abstract class BrightnessMappingStrategy {
+         }
+ 
+         private void computeSpline() {
++            computeSpline(usesCurvePolicy());
++        }
++
++        private void computeSpline(boolean usePolicy) {
++            if (usePolicy) mAutoBrightnessAdjustment = mExplicitCurveAdjustment;
+             Pair<float[], float[]> defaultCurve = mConfig.getCurve();
+             float[] defaultLux = defaultCurve.first;
+             float[] defaultNits = defaultCurve.second;
+@@ -1262,6 +1328,25 @@ public abstract class BrightnessMappingStrategy {
+             for (int i = 0; i < nits.length; i++) {
+                 nits[i] = mBrightnessToAdjustedNitsSpline.interpolate(brightness[i]);
+             }
++            mHasPolicyPins = false;
++            if (usePolicy) {
++                try {
++                    BrightnessCurvePolicy.Curve edited = mCurvePolicy.fit(lux, nits);
++                    if (edited != null) {
++                        float[] x = edited.lux(), y = edited.nits();
++                        if (!isValidMapping(x, y) || x.length < 2
++                                || !Float.isFinite(x[x.length - 1])
++                                || !Float.isFinite(y[y.length - 1])) {
++                            throw new IllegalArgumentException("Invalid physical curve");
++                        }
++                        mBrightnessSpline = Spline.createSpline(x, y);
++                        mHasPolicyPins = true;
++                        return;
++                    }
++                } catch (RuntimeException | LinkageError e) {
++                    disableCurvePolicy(e);
++                }
++            }
+             mBrightnessSpline = Spline.createSpline(lux, nits);
+         }
+ 
+diff --git a/services/core/java/com/android/server/display/DisplayPowerController.java b/services/core/java/com/android/server/display/DisplayPowerController.java
+index f839a31..df041fc 100644
+--- a/services/core/java/com/android/server/display/DisplayPowerController.java
++++ b/services/core/java/com/android/server/display/DisplayPowerController.java
+@@ -89,6 +89,7 @@ import com.android.internal.util.RingBuffer;
+ import com.android.server.LocalServices;
+ import com.android.server.LockGuard;
+ import com.android.server.am.BatteryStatsService;
++import com.android.server.display.BrightnessMappingStrategy.PhysicalMappingStrategy;
+ import com.android.server.display.RampAnimator.DualRampAnimator;
+ import com.android.server.display.brightness.BrightnessEvent;
+ import com.android.server.display.brightness.BrightnessReason;
+@@ -670,12 +671,17 @@ final class DisplayPowerController implements AutomaticBrightnessController.Call
+             return;
+         }
+ 
++        float[] adjustedNits = getRbcAdjustedNits();
++        mIsRbcActive = mCdsi.isReduceBrightColorsActivated();
++        mAutomaticBrightnessController.recalculateSplines(mIsRbcActive, adjustedNits);
++    }
++
++    private float[] getRbcAdjustedNits() {
+         float[] adjustedNits = new float[mNitsRange.length];
+         for (int i = 0; i < mNitsRange.length; i++) {
+             adjustedNits[i] = mCdsi.getReduceBrightColorsAdjustedBrightnessNits(mNitsRange[i]);
+         }
+-        mIsRbcActive = mCdsi.isReduceBrightColorsActivated();
+-        mAutomaticBrightnessController.recalculateSplines(mIsRbcActive, adjustedNits);
++        return adjustedNits;
+     }
+ 
+     /**
+@@ -1056,9 +1062,36 @@ final class DisplayPowerController implements AutomaticBrightnessController.Call
+         BrightnessMappingStrategy defaultModeBrightnessMapper =
+                 mInjector.getDefaultModeBrightnessMapper(context, mDisplayDeviceConfig,
+                         mDisplayWhiteBalanceController);
++        if (defaultModeBrightnessMapper == null && mAutomaticBrightnessController != null
++                && mAutomaticBrightnessController.hasCurvePolicy()) {
++            mDisplayBrightnessController.resetAutoBrightness();
++            mAutomaticBrightnessController = null;
++        }
+         brightnessMappers.append(AUTO_BRIGHTNESS_MODE_DEFAULT,
+                 defaultModeBrightnessMapper);
+ 
++        if (mDisplayId == Display.DEFAULT_DISPLAY && mIsDisplayInternal
++                && defaultModeBrightnessMapper instanceof PhysicalMappingStrategy pm) {
++            String name = context.getString(R.string.config_brightnessCurvePolicy);
++            if (!name.isEmpty()) {
++                try {
++                    float[] nits = mDisplayDeviceConfig.getNits();
++                    pm.setCurvePolicy(context.getClassLoader().loadClass(name)
++                            .asSubclass(BrightnessCurvePolicy.class)
++                            .getConstructor(BrightnessCurvePolicy.Environment.class)
++                            .newInstance(new BrightnessCurvePolicy.Environment(mUniqueDisplayId,
++                                    nits[0], nits[nits.length - 1])));
++                    // Replacing an ABC for a new preset need not generate another RBC callback.
++                    if (mCdsi != null && mCdsi.isReduceBrightColorsActivated()) {
++                        pm.recalculateSplines(true, getRbcAdjustedNits());
++                    }
++                } catch (ReflectiveOperationException | RuntimeException | LinkageError e) {
++                    pm.setCurvePolicy(null);
++                    Slog.e(mTag, "Unable to load brightness curve policy " + name, e);
++                }
++            }
++        }
++
+         final boolean isIdleScreenBrightnessEnabled = context.getResources().getBoolean(
+                 R.bool.config_enableIdleScreenBrightnessMode);
+         if (isIdleScreenBrightnessEnabled) {
+@@ -1482,6 +1515,13 @@ final class DisplayPowerController implements AutomaticBrightnessController.Call
+         mBrightnessRangeController.onBrightnessChanged(brightnessState, unthrottledBrightnessState,
+                 clampedState);
+ 
++        if (mAutomaticBrightnessController != null) {
++            mAutomaticBrightnessController.setCurveInteractive(brightnessState > 0
++                    && state == Display.STATE_ON
++                    && (mPowerRequest.policy == DisplayPowerRequest.POLICY_DIM
++                            || mPowerRequest.policy == DisplayPowerRequest.POLICY_BRIGHT));
++        }
++
+         // Initial HDR value to be replaced with calculated HDR value if one exists.
+         float hdrBrightness = brightnessState;
+ 
+diff --git a/services/proguard.flags b/services/proguard.flags
+index 36d0f05..8c703e9 100644
+--- a/services/proguard.flags
++++ b/services/proguard.flags
+@@ -8,6 +8,10 @@
+ # optimization. This enables inlining of trivial getter/setter methods.
+ -allowaccessmodification
+ 
++# A system-server JAR implements the optional physical brightness curve policy.
++-keep interface com.android.server.display.BrightnessCurvePolicy { *; }
++-keep class com.android.server.display.BrightnessCurvePolicy$** { *; }
++
+ # Process entrypoint
+ -keep class com.android.server.SystemServer {
+   public static void main(java.lang.String[]);
+diff --git a/services/core/java/com/android/server/display/AutomaticBrightnessController.java b/services/core/java/com/android/server/display/AutomaticBrightnessController.java
+index 858299b..1f1e808 100644
+--- a/services/core/java/com/android/server/display/AutomaticBrightnessController.java
++++ b/services/core/java/com/android/server/display/AutomaticBrightnessController.java
+@@ -58,2 +58,3 @@ import com.android.internal.os.BackgroundThread;
+ import com.android.server.EventLogTags;
++import com.android.server.display.BrightnessMappingStrategy.PhysicalMappingStrategy;
+ import com.android.server.display.brightness.BrightnessEvent;
+@@ -205,2 +206,5 @@ public class AutomaticBrightnessController {
+     private boolean mAmbientLuxValid;
++    private final PhysicalMappingStrategy mCurveMapper;
++    private boolean mCurveInteractive;
++    private Runnable mNativeHandoff;
+ 
+@@ -344,2 +348,4 @@ public class AutomaticBrightnessController {
+         mCurrentBrightnessMapper = brightnessMappingStrategyMap.get(AUTO_BRIGHTNESS_MODE_DEFAULT);
++        mCurveMapper = mCurrentBrightnessMapper instanceof PhysicalMappingStrategy pm
++                && pm.hasCurvePolicy() ? pm : null;
+         mScreenBrightnessRangeMinimum = brightnessMin;
+@@ -387,3 +393,10 @@ public class AutomaticBrightnessController {
+         if (userNits != BrightnessMappingStrategy.INVALID_NITS) {
+-            setScreenBrightnessByUser(userLux, getBrightnessFromNits(userNits));
++            float brightness = getBrightnessFromNits(userNits);
++            if (usesCurvePolicy() && userLux != INVALID_LUX && Float.isFinite(brightness)) {
++                // The first configure supplies the caller's config. Keep its native handoff
++                // available until then, without seeding the editor or changing its adjustment.
++                mNativeHandoff = () -> addNativePoint(userLux, brightness);
++            } else {
++                setScreenBrightnessByUser(userLux, brightness);
++            }
+         }
+@@ -475,3 +488,3 @@ public class AutomaticBrightnessController {
+             // happens after we update the autobrightness adjustment since it may reset it.
+-            changed |= setScreenBrightnessByUser(brightness);
++            changed |= commitScreenBrightness(brightness);
+         }
+@@ -499,2 +512,9 @@ public class AutomaticBrightnessController {
+     public void stop() {
++        if (mCurveMapper != null) {
++            if (mHandler.getLooper().isCurrentThread()) {
++                mCurveMapper.clearCurvePoints();
++            } else {
++                mHandler.post(mCurveMapper::clearCurvePoints);
++            }
++        }
+         setLightSensorEnabled(false);
+@@ -566,3 +586,4 @@ public class AutomaticBrightnessController {
+         }
+-        if (!isInteractivePolicy(policy) && isInteractivePolicy(oldPolicy) && !isInIdleMode()) {
++        if (!isInteractivePolicy(policy) && isInteractivePolicy(oldPolicy) && !isInIdleMode()
++                && !usesCurvePolicy()) {
+             mHandler.sendEmptyMessageDelayed(MSG_INVALIDATE_CURRENT_SHORT_TERM_MODEL,
+@@ -580,2 +601,35 @@ public class AutomaticBrightnessController {
+ 
++    boolean hasCurvePolicy() {
++        return mCurveMapper != null && mCurveMapper.hasCurvePolicy();
++    }
++
++    private boolean usesCurvePolicy() {
++        return mCurveMapper != null && mCurveMapper == mCurrentBrightnessMapper
++                && mCurveMapper.usesCurvePolicy();
++    }
++
++    void setCurveInteractive(boolean interactive) {
++        if (mCurveMapper == null || !mCurveMapper.usesCurvePolicy()
++                || interactive == mCurveInteractive) return;
++        mCurveInteractive = interactive;
++        mCurveMapper.updatePolicy(policy -> {
++            policy.setInteractive(interactive, SystemClock.elapsedRealtime());
++            return false;
++        });
++    }
++
++    private boolean commitScreenBrightness(float brightness) {
++        if (usesCurvePolicy()) {
++            if (!mAmbientLuxValid || !Float.isFinite(mAmbientLux) || mAmbientLux < 0
++                    || !Float.isFinite(brightness)) return false;
++            float cap = mBrightnessClamperController.getMaxBrightness();
++            if (mBrightnessClamperController.isThrottled() && (brightness >= cap
++                    || BrightnessSynchronizer.floatEquals(brightness, cap))) return false;
++            mCurveMapper.commitCurvePoint(mAmbientLux, brightness);
++            if (usesCurvePolicy()) return true;
++            // The policy failed. Process the same real edit using the native short-term model.
++        }
++        return setScreenBrightnessByUser(brightness);
++    }
++
+     private boolean setScreenBrightnessByUser(float brightness) {
+@@ -590,8 +644,13 @@ public class AutomaticBrightnessController {
+     private boolean setScreenBrightnessByUser(float lux, float brightness) {
+-        if (lux == INVALID_LUX || Float.isNaN(brightness)) {
++        // Constructor handoff, RBC re-anchoring and idle replay are not new user edits.
++        if (usesCurvePolicy() || lux == INVALID_LUX || Float.isNaN(brightness)) {
+             return false;
+         }
++        addNativePoint(lux, brightness);
++        return true;
++    }
++
++    private void addNativePoint(float lux, float brightness) {
+         mCurrentBrightnessMapper.addUserDataPoint(lux, brightness);
+         mShortTermModel.setUserBrightness(lux, brightness);
+-        return true;
+     }
+@@ -599,2 +658,8 @@ public class AutomaticBrightnessController {
+     public void resetShortTermModel() {
++        mNativeHandoff = null;
++        if (mCurveMapper != null) mCurveMapper.clearCurvePoints();
++        resetCurrentShortTermModel();
++    }
++
++    private void resetCurrentShortTermModel() {
+         mCurrentBrightnessMapper.clearUserDataPoints();
+@@ -606,4 +671,14 @@ public class AutomaticBrightnessController {
+             boolean shouldResetShortTermModel) {
++        if (mNativeHandoff != null) {
++            if (mCurrentBrightnessMapper == mCurveMapper && configuration != null
++                    && !configuration.equals(mCurveMapper.getDefaultConfig())) {
++                mNativeHandoff.run();
++            }
++            mNativeHandoff = null;
++        }
+         boolean changed = mBrightnessMappingStrategyMap.get(AUTO_BRIGHTNESS_MODE_DEFAULT)
+                                   .setBrightnessConfiguration(configuration);
++        if (isInIdleMode() && shouldResetShortTermModel && mCurveMapper != null) {
++            mCurveMapper.clearCurvePoints();
++        }
+         if (!isInIdleMode() && shouldResetShortTermModel) {
+@@ -826,3 +901,6 @@ public class AutomaticBrightnessController {
+         // If the short term model was invalidated and the change is drastic enough, reset it.
+-        mShortTermModel.maybeReset(mAmbientLux);
++        if (mCurveMapper != null && mCurveMapper.usesCurvePolicy()) {
++            mCurveMapper.updatePolicy(policy -> policy.onAcceptedLux(mAmbientLux));
++        }
++        if (!usesCurvePolicy()) mShortTermModel.maybeReset(mAmbientLux);
+     }
+@@ -1213,6 +1291,6 @@ public class AutomaticBrightnessController {
+         mHandler.removeMessages(MSG_INVALIDATE_PAUSED_SHORT_TERM_MODEL);
+-        // Send delayed timeout
+-        mHandler.sendEmptyMessageAtTime(MSG_INVALIDATE_PAUSED_SHORT_TERM_MODEL,
+-                mClock.uptimeMillis()
+-                        + mCurrentBrightnessMapper.getShortTermModelTimeout());
++        if (!usesCurvePolicy()) {
++            mHandler.sendEmptyMessageAtTime(MSG_INVALIDATE_PAUSED_SHORT_TERM_MODEL,
++                    mClock.uptimeMillis() + mCurrentBrightnessMapper.getShortTermModelTimeout());
++        }
+ 
+@@ -1226,3 +1304,3 @@ public class AutomaticBrightnessController {
+         if (mPausedShortTermModel != null) {
+-            if (!mPausedShortTermModel.maybeReset(mAmbientLux)) {
++            if (!usesCurvePolicy() && !mPausedShortTermModel.maybeReset(mAmbientLux)) {
+                 setScreenBrightnessByUser(mPausedShortTermModel.mAnchor,
+@@ -1246,2 +1324,11 @@ public class AutomaticBrightnessController {
+         Slog.i(TAG, "Switching to mode " + autoBrightnessModeToString(mode));
++        if (hasCurvePolicy() && (mCurrentBrightnessMapper == mCurveMapper
++                || mode == AUTO_BRIGHTNESS_MODE_DEFAULT)) {
++            boolean suspend = mode != AUTO_BRIGHTNESS_MODE_DEFAULT;
++            mCurveMapper.updatePolicy(policy -> {
++                policy.setSuspended(suspend);
++                return mCurveMapper.usesCurvePolicy();
++            });
++            if (!suspend && mCurveMapper.usesCurvePolicy()) mShortTermModel.reset();
++        }
+         if (mode == AUTO_BRIGHTNESS_MODE_IDLE
+@@ -1250,3 +1337,3 @@ public class AutomaticBrightnessController {
+         } else {
+-            resetShortTermModel();
++            resetCurrentShortTermModel();
+             mCurrentBrightnessMapper = mBrightnessMappingStrategyMap.get(mode);
+@@ -1320,2 +1407,7 @@ public class AutomaticBrightnessController {
+         mCurrentBrightnessMapper.recalculateSplines(applyAdjustment, adjustment);
++        if (hasCurvePolicy() && mCurrentBrightnessMapper != mCurveMapper) {
++            // RBC can change while the default mapper is parked.
++            mCurveMapper.recalculateSplines(applyAdjustment, adjustment);
++            mCurveMapper.clearUserDataPoints();
++        }
+ 
+@@ -1379,3 +1471,3 @@ public class AutomaticBrightnessController {
+                 if (mCurrentBrightnessMapper.shouldResetShortTermModel(currentLux, mAnchor)) {
+-                    resetShortTermModel();
++                    resetCurrentShortTermModel();
+                 } else {

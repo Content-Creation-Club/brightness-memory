@@ -1,0 +1,5 @@
+# DisplayPowerController resolves this system-server class from a resource.
+-keep class me.sandai.display.memory.BrightnessMemoryPolicy {
+    public <init>(com.android.server.display.BrightnessCurvePolicy$Environment);
+    public *;
+}
