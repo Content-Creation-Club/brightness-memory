@@ -26,7 +26,7 @@ The loader prefers `/product/etc/displayconfig/brightness_memory_<uniqueDisplayI
 
 ## Profile
 
-Start with the [minimal profile](examples/brightness_memory_minimal.xml). The root is `<brightnessMemory version="1">`; each child below is optional and may appear once.
+Start with the [minimal profile](examples/brightness_memory_minimal.xml). The root is `<brightnessMemory>`; each child below is optional and may appear once.
 
 | Element | Attributes and defaults |
 |---|---|

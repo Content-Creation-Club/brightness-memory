@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- Three edit bands; qualifying wakes use the host panel's physical range. -->
-<brightnessMemory version="1">
+<brightnessMemory>
     <edit boundariesLux="30, 300" />
 </brightnessMemory>

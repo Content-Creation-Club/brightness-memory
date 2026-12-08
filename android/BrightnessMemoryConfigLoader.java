@@ -30,10 +30,9 @@ final class BrightnessMemoryConfigLoader {
             });
             var doc = parser.parse(input);
             Element root = doc.getDocumentElement();
-            attrs(root, "version");
-            if (doc.getDoctype() != null || !"brightnessMemory".equals(root.getTagName())
-                    || !"1".equals(root.getAttribute("version"))) {
-                throw new IllegalArgumentException("Expected brightnessMemory version 1");
+            attrs(root);
+            if (doc.getDoctype() != null || !"brightnessMemory".equals(root.getTagName())) {
+                throw new IllegalArgumentException("Expected brightnessMemory root");
             }
             float[] bands = {30, 300}, lux = {}, min = {}, max = {};
             int taper = 4;

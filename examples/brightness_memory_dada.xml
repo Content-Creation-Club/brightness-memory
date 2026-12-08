@@ -6,7 +6,7 @@
      N = 2*F1 + (N-2)*(100-2*F1)/98. Above 8000 multiply by the high-lux scale.
      8000: 1060*0.6540377 = 693.280 nits; 64000: 693.280*3.018868 = 2092.92 nits.
      Between the samples below the wake envelope interpolates linearly. -->
-<brightnessMemory version="1">
+<brightnessMemory>
     <edit boundariesLux="30, 300" />
     <envelope lux="0, 1, 5, 10, 15, 20, 25,
                    30, 100, 500, 1000, 2000, 3000, 4000,
